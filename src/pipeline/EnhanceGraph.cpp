@@ -86,6 +86,11 @@ bool amdFlowPlaneRequested() { wchar_t v[4]{}; return GetEnvironmentVariableW(L"
 // Veyra-AMD: the thin-grow object mask goes to XeSS as a UI layer (VEYRA_AMD_THIN_UI=1 with VEYRA_AMD_THIN_GROW=1)
 bool amdThinUiRequested() { wchar_t v[4]{},g[4]{}; return GetEnvironmentVariableW(L"VEYRA_AMD_THIN_UI",v,4)>0&&v[0]==L'1'&&GetEnvironmentVariableW(L"VEYRA_AMD_THIN_GROW",g,4)>0&&g[0]==L'1'; }
 // Veyra-AMD: test override of the FG motion source (VEYRA_AMD_FG_MOTION=zero|flow), for A/B runs on a replay clip.
+// object-7: the same override for a settings value, so applySettings compares like with like (else every live edit is refused).
+engine::MotionSource amdFgMotionOverridden(engine::MotionSource m) {
+    wchar_t v[8]{}; if(GetEnvironmentVariableW(L"VEYRA_AMD_FG_MOTION",v,8)==0)return m;
+    return v[0]==L'z'?engine::MotionSource::Zero:v[0]==L'f'?engine::MotionSource::OpticalFlow:m;
+}
 void applyAmdFgMotionOverride(EnhanceGraphDesc& d) {
     wchar_t v[8]{}; if(GetEnvironmentVariableW(L"VEYRA_AMD_FG_MOTION",v,8)==0)return;
     if(v[0]==L'z')d.fgMotion=engine::MotionSource::Zero; else if(v[0]==L'f')d.fgMotion=engine::MotionSource::OpticalFlow; else return;
@@ -5295,7 +5300,7 @@ uint64_t EnhanceGraph::failedNgxResult() const {
 bool EnhanceGraph::applySettings(const engine::EnhancementSettings& s){
     if(!s.validate().empty()||s.videoDenoiseEnabled!=desc_.videoDenoiseEnabled)return false;
     if(s.hdrOutputMode!=desc_.hdrOutputMode||
-       (desc_.enableFg&&s.fgMotion!=desc_.fgMotion)||
+       (desc_.enableFg&&amdFgMotionOverridden(s.fgMotion)!=desc_.fgMotion)||
        (desc_.enableSr&&s.srMotion!=desc_.srMotion)||
        (desc_.enableNr&&s.nrMotion!=desc_.nrMotion))return false;
     // These change the admitted split topology/reference contract. Refuse

@@ -1066,6 +1066,29 @@ Window {
     Shortcut { sequence: "Shift+X"; onActivated: veyra.nudgeSubtitle(1000) }
     Shortcut { sequence: "T"; onActivated: veyra.cycleSubtitle(false) }
     Shortcut { sequence: "Y"; onActivated: veyra.cycleSubtitle(true) }
+    // object-8 (Veyra-AMD): L steps the selected colour node to the next imported LUT
+    // (menu order, wraps, "No LUT" excluded) through the menu's setColourLut, then
+    // ignores L for 5 s. Ctrl+L stays the fullscreen lock.
+    Shortcut {
+        sequence: "L"
+        autoRepeat: false
+        enabled: !lutCycleHold.running && dialogs.dialog === "" && !screenCrop.editing && !root.onboardingActive
+            && !root.ps5InputLocked && !veyra.moonlightCaptured && (!settingsPage.visible || settingsPage.capturingKey === "")
+        onActivated: {
+            const luts = veyra.lutLibrary
+            if (veyra.colourState.index < 0 || luts.length < 2) {
+                veyra.logUi("ui-colour", "lut cycle skipped luts=" + luts.length + " colourNode=" + veyra.colourState.index)
+                return
+            }
+            lutCycleHold.restart()
+            const next = luts[(luts.indexOf(veyra.colourState.lutName) + 1) % luts.length]
+            if (veyra.setColourLut(next)) {
+                veyra.logUi("ui-colour", "lut cycle " + next)
+                toast.show("LUT · " + next, false)
+            }
+        }
+    }
+    Timer { id: lutCycleHold; interval: 5000 }
 
     // Toasts: a refused edit, a finished export, a failed open.
     UpdateBanner {
