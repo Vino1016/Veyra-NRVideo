@@ -1,4 +1,5 @@
 #include "veyra/gfx/XessPresenter.h"
+#include "veyra/gfx/PresentCapture.h"
 #include "veyra/diagnostics/CpuStallTrace.h"
 #include "veyra/Log.h"
 #include "veyra/RuntimePaths.h"
@@ -236,6 +237,10 @@ bool XessPresenter::bindSwapChain(ID3D12CommandQueue* queue,IDXGIFactory2* facto
     auto& p=*p_;
     if(!p.fg||!p.ll)return false;
     xefg_swapchain_d3d12_init_params_t init{};init.maxInterpolatedFrames=p.requestedGenerated>0?p.requestedGenerated:1;init.uiMode=XEFG_SWAPCHAIN_UI_MODE_AUTO;
+    // Veyra-AMD experiment: VEYRA_AMD_XESS_UI_COMPOSE=1 turns XeSS-FG UI composition on (it is off by default, and then
+    // uiMode has no effect); VEYRA_AMD_XESS_UI_MODE=<0..5> picks the xefg_swapchain_ui_mode_t (default AUTO).
+    const bool amdUiCompose=[]{wchar_t v[4]{};return GetEnvironmentVariableW(L"VEYRA_AMD_XESS_UI_COMPOSE",v,4)>0&&v[0]==L'1';}();
+    if(wchar_t v[4]{};amdUiCompose&&GetEnvironmentVariableW(L"VEYRA_AMD_XESS_UI_MODE",v,4)>0&&v[0]>=L'0'&&v[0]<=L'5')init.uiMode=xefg_swapchain_ui_mode_t(v[0]-L'0');
     xefg_swapchain_properties_t properties{};
     // The API can wrap a caller-owned native swapchain if one is supplied.
     // Veyra's sink supplies an empty pointer after releasing the old backend;
@@ -252,6 +257,16 @@ bool XessPresenter::bindSwapChain(ID3D12CommandQueue* queue,IDXGIFactory2* facto
     if(!p.check(p.xefgSwapChainD3D12GetPropertiesFn(p.fg,&init,desc.Width,desc.Height,desc.Format,&properties),"Properties",true)||properties.maxSupportedInterpolations<1)return false;
     log::info("xess-fg",std::format("swapchain={}x{} maxInterpolations={} bufferHeap={} textureHeap={} estimated-motion constant-depth experimental",desc.Width,desc.Height,properties.maxSupportedInterpolations,properties.tempBufferHeapSize,properties.tempTextureHeapSize));
     if(!p.check(p.xefgSwapChainD3D12InitFromSwapChainDescFn(p.fg,window,&desc,nullptr,queue,factory,&init),"Init",true))return false;
+    // Veyra-AMD diagnostics: F6 captures presented (real + generated) frames.
+#ifdef VEYRA_AMD_DIAG
+    if(wchar_t f[4]{};GetEnvironmentVariableW(L"VEYRA_AMD_PRESENT_CAPTURE",f,4)>0&&f[0]==L'1')(void)presentCaptureInstall(queue,factory);
+    veyra::log::warn("amd-diag","Veyra-AMD diagnostic build: the Present capture hook (F6) is available");
+#endif
+    }
+    if(amdUiCompose){
+        const auto setUi=reinterpret_cast<decltype(&xefgSwapChainSetUiCompositionState)>(GetProcAddress(p.fgDll,"xefgSwapChainSetUiCompositionState"));
+        if(!setUi||!p.check(setUi(p.fg,XEFG_SWAPCHAIN_UI_COMPOSITION_STATE_ENABLED),"UI composition on (Veyra-AMD)",true))return false;
+        log::info("xess-fg",std::format("Veyra-AMD: UI composition on, ui mode {}",int(init.uiMode)));
     }
     if(p.requestedGenerated>0&&!p.check(p.xefgSwapChainSetNumInterpolatedFramesFn(p.fg,p.requestedGenerated),"SetNumInterpolatedFrames",true))return false;
     // Test-only (frame-generation quality experiments): present only interpolated
@@ -354,6 +369,9 @@ bool XessPresenter::tag(ID3D12GraphicsCommandList* list,ID3D12Resource* color,ID
     xefg_swapchain_frame_constant_data_t constants{};
     for(unsigned i=0;i<4;++i){constants.viewMatrix[i*5]=1;constants.projectionMatrix[i*5]=1;}
     constants.motionVectorScaleX=constants.motionVectorScaleY=1;
+    // Veyra-AMD experiment: VEYRA_AMD_XESS_MV_SCALE=<float> (default 1) for the low-res motion unit check.
+    static const float amdMvScale=[]{wchar_t v[16]{};return GetEnvironmentVariableW(L"VEYRA_AMD_XESS_MV_SCALE",v,16)>0?float(_wtof(v)):1.0f;}();
+    if(amdMvScale>0&&amdMvScale!=1.0f)constants.motionVectorScaleX=constants.motionVectorScaleY=amdMvScale;
     constants.resetHistory=reset?1:0;constants.frameRenderTime=elapsedMs;
     return p.check(p.xefgSwapChainTagFrameConstantsFn(p.fg,p.id,&constants),"Tag constants");
 #else

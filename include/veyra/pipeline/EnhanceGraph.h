@@ -55,7 +55,7 @@ struct SwsContext;
 struct NVSDK_NGX_Parameter;
 struct NVSDK_NGX_Handle;
 namespace veyra::guidance { class AmdOpticalFlow; class GpuDisOpticalFlow; }
-namespace veyra::pipeline { class VfgBackend; class VfxSrBackend; class NisScaler; }
+namespace veyra::pipeline { class VfgBackend; class VfxSrBackend; class NisScaler; class AmdFlowPyramid; }
 
 namespace veyra::gfx {
 class XessSrBackend;
@@ -858,6 +858,12 @@ public:
     uint32_t fgMultiplier() const { return desc_.fgMultiplier; }
     ID3D12Resource* presentMotion(uint32_t slot) const { return presentMotion_[slot%2].Get(); }
     ID3D12Resource* presentDepth() const { return depthTex_.Get(); }
+    // Veyra-AMD, VEYRA_AMD_XESS_DEPTH_OBJ: the object block mask of the same source frame as presentMotion(slot)
+    // (R8, one texel per 8x8 flow block, flow size amdObjectFlowW/H), or null
+    ID3D12Resource* amdObjectMask(uint32_t slot) const { return amdObjMask_[slot%2].Get(); }
+    ID3D12Resource* amdObjectConfidence(uint32_t slot) const { return amdObjConf_[slot%2].Get(); }   // 1x1, .x = C
+    uint32_t amdObjectFlowW() const { return amdObjFlowW_; }
+    uint32_t amdObjectFlowH() const { return amdObjFlowH_; }
     bool presentMotionValid(uint32_t slot) const { return presentMotionValid_[slot%2]; }
     uint64_t motionPreviousSource(uint32_t slot) const { return motionPreviousSource_[slot%2]; }
     uint64_t lastNvofSignal() const;
@@ -869,6 +875,19 @@ public:
     // Guidance outputs (quality statistics; diagnostic readback only).
     ID3D12Resource* flowResource() const { return flowTex_.Get(); }
     ID3D12Resource* confidenceResource() const { return confTex_.Get(); }
+    // Veyra-AMD: motion-path textures for the F7 flow dump (VEYRA_AMD_FLOW_DUMP=1).
+    // Borrowed after process; each entry carries its tracked state.
+    ID3D12Resource* amdPlaneMotion() const;   // flow pyramid planes: the motion XeSS reads, or null
+    struct MotionDumpEntry { const char* name; ID3D12Resource* resource; D3D12_RESOURCE_STATES state; };
+    std::vector<MotionDumpEntry> diagnosticMotionDump() const {
+        std::vector<MotionDumpEntry> out;
+        auto add=[&](const char* n,ID3D12Resource* r){if(r)out.push_back({n,r,tracker_.get(r)});};
+        add("of_input_prev",nvofInA_.Get());add("of_input_cur",nvofInB_.Get());add("of_raw",nvofRawTex_.Get());if(amdPyr_)add("of_raw_amd",amdRawVectors_);
+        add("flow_dense",flowTex_.Get());add("flow_confidence",confTex_.Get());
+        add("fg_refined",fgFlowRefined_.Get());add("fg_filled",fgFlowFilled_.Get());add("fg_base",fgBaseFlow_.Get());
+        add("xess_motion",amdPlaneMotion());   // the plane motion XeSS reads (COMMON after the copy)
+        return out;
+    }
     // Test-only borrowed ingress output. Read after process, restore NON_PIXEL_SHADER_RESOURCE.
     ID3D12Resource* diagnosticLinearInput() const { return srcRgba_.Get(); }
     // Offline diagnostics only. Borrowed after process; restore NON_PIXEL_SHADER_RESOURCE.
@@ -1058,6 +1077,7 @@ private:
     // that adds or removes a layer is detected as a rebuild.
     uint32_t nrLayerCount_=1;
     ComPtr<ID3D12Resource> presentMotion_[2];
+    ComPtr<ID3D12Resource> amdObjMask_[2], amdObjConf_[2]; uint32_t amdObjFlowW_=0, amdObjFlowH_=0;
     bool presentMotionValid_[2]={};
     // FG motion with the optical-flow source (XeSS present path, and graph DLSS/FSR/ANR since
     // 2026-11-13): per-pixel refined NVOF or FidelityFX vectors with disocclusion fill
@@ -1095,6 +1115,10 @@ private:
     ComPtr<ID3D12Resource> nvofCostTex_;
     ComPtr<ID3D12Resource> nvofInA_;
     ComPtr<ID3D12Resource> nvofInB_;
+    ID3D12Resource* amdRawVectors_=nullptr;   // FidelityFX vectors, the pyramid's fallback candidate
+    std::unique_ptr<AmdFlowPyramid> amdPyr_; // VEYRA_AMD_FLOW_PYRAMID=1
+    uint32_t amdPyrFrames_=0;
+    ComputePass amdZoneTintPass_;   // VEYRA_AMD_ZONE_DEBUG
     uint8_t* mappedLuma_[2] = {};
     uint8_t* mappedChroma_[2] = {};
     std::vector<uint8_t> nv12Buf_;

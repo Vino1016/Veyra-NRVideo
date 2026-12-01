@@ -35,6 +35,9 @@ public:
         pipeline::GraphicsPass blit;
         pipeline::ComputePass motion;
         std::array<Microsoft::WRL::ComPtr<ID3D12Resource>,2> motionTextures;
+        pipeline::ComputePass amdDepth;   // Veyra-AMD XeSS depth experiment (VEYRA_AMD_XESS_LOWMV / _DEPTH_OBJ)
+        std::array<Microsoft::WRL::ComPtr<ID3D12Resource>,2> amdDepthTextures;
+        bool amdDepthObject=false;
         std::unique_ptr<gfx::XessPresenter> xess;
     };
     // CPU/driver pipeline creation only. The rendering owner still opens and
@@ -173,6 +176,10 @@ private:
     bool adaptivePassesAttempted_=false;
     pipeline::ComputePass presentMotionPass_;
     std::array<Microsoft::WRL::ComPtr<ID3D12Resource>,2> presentMotion_;
+    pipeline::ComputePass amdDepthPass_;
+    std::array<Microsoft::WRL::ComPtr<ID3D12Resource>,2> amdDepth_;
+    bool amdDepthObject_=false;
+    int amdPlainViewLogged_=-1;   // Veyra-AMD object-3: the last logged object-depth view state
     PreviewView previousXessView_{};
     unsigned previousXessWidth_=0,previousXessHeight_=0;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> rtvs_;

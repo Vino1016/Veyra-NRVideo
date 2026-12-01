@@ -1,5 +1,6 @@
 #include "veyra/gfx/PresentSink.h"
 #include "veyra/gfx/PresentationHooks.h"
+#include "veyra/gfx/PresentCapture.h"
 
 #include <windows.h>
 #include <d3d12sdklayers.h>
@@ -281,6 +282,11 @@ bool PresentSink::initialize(ID3D12Device* device, ID3D12CommandQueue* queue,
     log::info("present",desc.hdr10?"output=HDR10 RGB10 PQ/BT2020":desc.hdr?"output=scRGB FP16 (1=80 nits)":"output=SDR RGB G22");
     // Block ALT+ENTER; the engine owns mode changes.
     (void)factory_->MakeWindowAssociation(hwnd_, DXGI_MWA_NO_WINDOW_CHANGES | DXGI_MWA_NO_ALT_ENTER);
+    // Veyra-AMD diagnostics: F6 present capture for every backend (DXGI/FSR/AMF/XeSS).
+#ifdef VEYRA_AMD_DIAG
+    if(wchar_t f[4]{};GetEnvironmentVariableW(L"VEYRA_AMD_PRESENT_CAPTURE",f,4)>0&&f[0]==L'1')(void)presentCaptureInstall(queue_,factory_.Get());
+    veyra::log::warn("amd-diag","Veyra-AMD diagnostic build: the Present capture hook (F6) is available");
+#endif
     if (!refetchBackBuffers()) {
         status = Status::WindowFailure;
         return false;

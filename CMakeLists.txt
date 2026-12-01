@@ -61,6 +61,12 @@ if(NOT VEYRA_NVOF_SDK_ROOT)
 endif()
 set(VEYRA_RUNTIME_ROOT "" CACHE PATH "Local NVIDIA runtime root")
 set(VEYRA_FFMPEG_ROOT "" CACHE PATH "vcpkg-installed x64-windows root with FFmpeg (player deps)")
+# Veyra-AMD (object-5, audit B7): test hooks (VEYRA_AMD_TEST_*) and the Present capture hook (VEYRA_AMD_PRESENT_CAPTURE, F6)
+# exist only in a diagnostic build; release builds have neither.
+option(VEYRA_AMD_DIAG "Veyra-AMD diagnostic build: test hooks and the Present capture hook" OFF)
+if(VEYRA_AMD_DIAG)
+  add_compile_definitions(VEYRA_AMD_DIAG=1)
+endif()
 option(VEYRA_ENABLE_DEINTERLACE "Enable optional LGPL FFmpeg deinterlacing module" ON)
 set(VEYRA_CLIP_TOOLS_ROOT "" CACHE PATH "vcpkg-installed x64-windows root with openh264-enabled FFmpeg (clip tooling only)")
 
@@ -191,6 +197,7 @@ add_library(veyra_gfx STATIC
   src/gfx/CommandSlotRing.cpp
   src/gfx/PresentSink.cpp
   src/gfx/XessPresenter.cpp
+  $<$<BOOL:${VEYRA_AMD_DIAG}>:src/gfx/PresentCapture.cpp>
   src/gfx/XessMfgUnlock.cpp
   src/gfx/XessPacing.cpp
   src/gfx/FsrFgPresenter.cpp
@@ -458,6 +465,19 @@ veyra_add_compute_shader(veyra_shader_hdr_coverage HdrCurveCoverage)
 veyra_add_compute_shader(veyra_shader_console_aim_luma ConsoleAimLuma)
 # NvofDensify: SHORT2 S10.5 raw flow -> workingExtent float2 + confidence.
 veyra_add_compute_shader(veyra_shader_nvof_densify NvofDensify)
+veyra_add_compute_shader(veyra_shader_amd_pyr_luma AmdPyrLuma)
+veyra_add_compute_shader(veyra_shader_amd_pyr_down AmdPyrDown)
+veyra_add_compute_shader(veyra_shader_amd_phase_fft AmdPhaseFft)
+veyra_add_compute_shader(veyra_shader_amd_phase_cross AmdPhaseCross)
+veyra_add_compute_shader(veyra_shader_amd_phase_argmax AmdPhaseArgmax)
+veyra_add_compute_shader(veyra_shader_amd_win_search AmdWinSearch)
+veyra_add_compute_shader(veyra_shader_amd_flow_final AmdFlowFinal)
+veyra_add_compute_shader(veyra_shader_amd_plane_fit AmdPlaneFit)
+veyra_add_compute_shader(veyra_shader_amd_plane_expand AmdPlaneExpand)
+veyra_add_compute_shader(veyra_shader_amd_thin_grow AmdThinGrow)
+veyra_add_compute_shader(veyra_shader_amd_zone_tint AmdZoneTint)
+veyra_add_compute_shader(veyra_shader_amd_motion_blur AmdMotionBlur)
+veyra_add_compute_shader(veyra_shader_amd_xess_depth AmdXessDepth)
 veyra_add_compute_shader(veyra_shader_nr_downsample NrDownsample)
 veyra_add_compute_shader(veyra_shader_nr_residual NrResidualComposite)
 veyra_add_compute_shader(veyra_shader_nr_temporal NrTemporal)
@@ -698,6 +718,14 @@ endif()
 
 # NVOF probe tool (phase5 gate expects veyra_nvof_probe.exe).
 set(VEYRA_NVOF_SDK_ROOT "" CACHE PATH "NVIDIA Optical Flow SDK root")
+# Veyra-AMD: without the NVOF SDK, a stub session keeps the shared EnhanceGraph
+# buildable; NVOF then reports itself unavailable at run time.
+if(NOT (VEYRA_NVOF_SDK_ROOT AND EXISTS "${VEYRA_NVOF_SDK_ROOT}/NvOFInterface/nvOpticalFlowCommon.h"))
+  add_library(veyra_nvof STATIC src/ngx/NvOfSessionStub.cpp)
+  target_compile_features(veyra_nvof PUBLIC cxx_std_20)
+  target_include_directories(veyra_nvof PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(veyra_nvof PUBLIC veyra_base veyra_gfx)
+endif()
 if(VEYRA_NVOF_SDK_ROOT AND EXISTS "${VEYRA_NVOF_SDK_ROOT}/NvOFInterface/nvOpticalFlowCommon.h")
   # Reusable NVOF D3D12 session (Phase 6 motion guidance for DLSSG).
   add_library(veyra_nvof STATIC src/ngx/NvOfSession.cpp)
@@ -740,14 +768,14 @@ endif()
 # EnhanceGraph (the real GPU chain) needs the NGX + NVOF backends; wire it
 # into veyra_pipeline only when both exist so bare contract builds still work.
 if(TARGET veyra_ngx AND TARGET veyra_nvof AND VEYRA_FFMPEG_ROOT)
-  target_sources(veyra_pipeline PRIVATE src/pipeline/EnhanceGraph.cpp src/pipeline/NisScaler.cpp src/pipeline/HudLock.cpp src/pipeline/SubtitleHold.cpp src/pipeline/HudProtect.cpp src/pipeline/NrTemporalPass.cpp src/pipeline/NrHoldPass.cpp src/pipeline/NrReusePass.cpp src/core/SceneCadenceAnalyzer.cpp)
+  target_sources(veyra_pipeline PRIVATE src/pipeline/EnhanceGraph.cpp src/pipeline/AmdFlowPyramid.cpp src/pipeline/NisScaler.cpp src/pipeline/HudLock.cpp src/pipeline/SubtitleHold.cpp src/pipeline/HudProtect.cpp src/pipeline/NrTemporalPass.cpp src/pipeline/NrHoldPass.cpp src/pipeline/NrReusePass.cpp src/core/SceneCadenceAnalyzer.cpp)
   target_include_directories(veyra_pipeline PRIVATE ${FFMPEG_INCLUDE_DIRS})
   target_link_libraries(veyra_pipeline PRIVATE veyra_ngx veyra_nvof ${FFMPEG_LIBRARIES})
   add_dependencies(veyra_pipeline
     veyra_shader_yuv_to_rgb veyra_shader_rgb_to_linear veyra_shader_parity_encode
     veyra_shader_parity_decode veyra_shader_scale_blit veyra_shader_nis veyra_shader_smart_sr_reduce veyra_shader_smart_sr_probe_reduce veyra_shader_smart_sr_probe_residual
     veyra_shader_hdr_amd_nr_encode veyra_shader_hdr_amd_nr_restore
-    veyra_shader_nv12_upload veyra_shader_nvof_densify veyra_shader_packed_capture veyra_shader_p210_input veyra_shader_y210_input)
+    veyra_shader_nv12_upload veyra_shader_nvof_densify veyra_shader_packed_capture veyra_shader_p210_input veyra_shader_y210_input veyra_shader_amd_pyr_luma veyra_shader_amd_pyr_down veyra_shader_amd_phase_fft veyra_shader_amd_phase_cross veyra_shader_amd_phase_argmax veyra_shader_amd_win_search veyra_shader_amd_flow_final veyra_shader_amd_plane_fit veyra_shader_amd_plane_expand veyra_shader_amd_thin_grow veyra_shader_amd_zone_tint veyra_shader_amd_motion_blur veyra_shader_amd_xess_depth)
 endif()
 
 # ---------------------------------------------------------------------------
@@ -1749,6 +1777,9 @@ add_executable(veyra_sr_reconstruction_tests tests/integration/SrReconstructionT
   target_include_directories(veyra_depth_response_tests PRIVATE ${FFMPEG_INCLUDE_DIRS})
   target_compile_definitions(veyra_depth_response_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN VEYRA_PROJECT_ROOT="${CMAKE_CURRENT_SOURCE_DIR}")
   target_link_libraries(veyra_depth_response_tests PRIVATE veyra_engine)
+  add_executable(veyra_amd_of_tool tools/amd_of_tool/main.cpp)
+  target_compile_features(veyra_amd_of_tool PRIVATE cxx_std_20)
+  target_link_libraries(veyra_amd_of_tool PRIVATE veyra_pipeline)
   add_executable(veyra_bidirectional_flow_tests tests/integration/BidirectionalFlowTests.cpp)
   target_compile_features(veyra_bidirectional_flow_tests PRIVATE cxx_std_20)
   target_link_libraries(veyra_bidirectional_flow_tests PRIVATE veyra_pipeline veyra_nvof)

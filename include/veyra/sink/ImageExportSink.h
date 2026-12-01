@@ -28,4 +28,8 @@ bool saveImage(const std::wstring& path, const RgbaImage&, bool jpeg=false, Imag
 bool saveHdrScreenshot(const std::wstring& path,gfx::D3D12DeviceContext&,gfx::CommandSlotRing&,ID3D12Resource*);
 bool saveHdrScreenshot(const std::wstring& path, const RgbaImage&, DXGI_FORMAT);
 bool loadImage(const std::wstring& path, RgbaImage&);
+// Veyra-AMD diagnostics: raw texture rows (tightly packed) to `path`.raw plus a
+// `path`.txt header "width height dxgiFormat bytesPerPixel". `state` is the
+// texture's current state; it is restored after the copy.
+bool dumpTextureRaw(gfx::D3D12DeviceContext&, gfx::CommandSlotRing&, ID3D12Resource*, D3D12_RESOURCE_STATES state, const std::wstring& path);
 }

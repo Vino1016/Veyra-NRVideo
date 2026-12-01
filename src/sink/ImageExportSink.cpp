@@ -29,6 +29,51 @@ bool checkHdrScreenshot(HRESULT hr, const char* stage) {
     return false;
 }
 }
+// Veyra-AMD: raw texture dump for the F7 flow dump (VEYRA_AMD_FLOW_DUMP=1)
+static bool readPixelsRaw(gfx::D3D12DeviceContext& ctx,gfx::CommandSlotRing& ring,ID3D12Resource* tex,RgbaImage& img,unsigned bytesPerPixel,D3D12_RESOURCE_STATES state=D3D12_RESOURCE_STATE_COMMON) {
+    if(!tex) return false;
+    auto d=tex->GetDesc();
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{}; UINT rows=0; UINT64 rowBytes=0,total=0;
+    ctx.device()->GetCopyableFootprints(&d,0,1,0,&fp,&rows,&rowBytes,&total);
+    D3D12_HEAP_PROPERTIES hp{}; hp.Type=D3D12_HEAP_TYPE_READBACK;
+    D3D12_RESOURCE_DESC bd{}; bd.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER; bd.Width=total;
+    bd.Height=1; bd.DepthOrArraySize=1; bd.MipLevels=1; bd.SampleDesc.Count=1; bd.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    ComPtr<ID3D12Resource> rb;
+    if(FAILED(ctx.device()->CreateCommittedResource(&hp,D3D12_HEAP_FLAG_NONE,&bd,D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&rb)))) return false;
+    Status st=Status::Ok; const auto slot=ring.slotCount()-1; auto* list=ring.acquire(slot,st); if(!list)return false;
+    D3D12_RESOURCE_BARRIER b{}; b.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b.Transition={tex,D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,state,D3D12_RESOURCE_STATE_COPY_SOURCE};
+    if(state!=D3D12_RESOURCE_STATE_COPY_SOURCE)list->ResourceBarrier(1,&b);
+    D3D12_TEXTURE_COPY_LOCATION src{},dst{};src.pResource=tex;src.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    dst.pResource=rb.Get();dst.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;dst.PlacedFootprint=fp;
+    list->CopyTextureRegion(&dst,0,0,0,&src,nullptr);
+    std::swap(b.Transition.StateBefore,b.Transition.StateAfter);if(state!=D3D12_RESOURCE_STATE_COPY_SOURCE)list->ResourceBarrier(1,&b);
+    if(!ring.submitAndSignal(slot)||!ring.waitIdle())return false;
+    uint8_t* data=nullptr; D3D12_RANGE range{0,static_cast<SIZE_T>(total)};
+    if(FAILED(rb->Map(0,&range,reinterpret_cast<void**>(&data))))return false;
+    img.width=static_cast<uint32_t>(d.Width);img.height=d.Height;img.pixels.resize(size_t(img.width)*img.height*bytesPerPixel);
+    for(UINT y=0;y<img.height;++y)std::memcpy(img.pixels.data()+size_t(y)*img.width*bytesPerPixel,data+fp.Offset+size_t(y)*fp.Footprint.RowPitch,size_t(img.width)*bytesPerPixel);
+    D3D12_RANGE empty{0,0};rb->Unmap(0,&empty);return true;
+}
+bool dumpTextureRaw(gfx::D3D12DeviceContext& ctx,gfx::CommandSlotRing& ring,ID3D12Resource* tex,D3D12_RESOURCE_STATES state,const std::wstring& path){
+    if(!tex)return false;const auto format=tex->GetDesc().Format;unsigned bpp=0;
+    switch(format){
+    case DXGI_FORMAT_R8_UINT:case DXGI_FORMAT_R8_UNORM:bpp=1;break;
+    case DXGI_FORMAT_R16_FLOAT:case DXGI_FORMAT_R16_UINT:case DXGI_FORMAT_R16_UNORM:bpp=2;break;
+    case DXGI_FORMAT_B8G8R8A8_UNORM:case DXGI_FORMAT_R8G8B8A8_UNORM:case DXGI_FORMAT_R16G16_SINT:case DXGI_FORMAT_R16G16_FLOAT:
+    case DXGI_FORMAT_R32_UINT:case DXGI_FORMAT_R32_FLOAT:case DXGI_FORMAT_R10G10B10A2_UNORM:case DXGI_FORMAT_R16G16_UINT:bpp=4;break;
+    case DXGI_FORMAT_R16G16B16A16_FLOAT:case DXGI_FORMAT_R32G32_FLOAT:bpp=8;break;
+    case DXGI_FORMAT_R32G32B32A32_FLOAT:bpp=16;break;
+    default:log::warn("flow-dump",std::format("unsupported format={}",unsigned(format)));return false;}
+    RgbaImage raw;if(!readPixelsRaw(ctx,ring,tex,raw,bpp,state))return false;
+    HANDLE f=CreateFileW((path+L".raw").c_str(),GENERIC_WRITE,0,nullptr,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);
+    if(f==INVALID_HANDLE_VALUE)return false;DWORD written=0;
+    const bool ok=WriteFile(f,raw.pixels.data(),DWORD(raw.pixels.size()),&written,nullptr)&&written==raw.pixels.size();CloseHandle(f);
+    const auto header=std::format("{} {} {} {}\n",raw.width,raw.height,unsigned(format),bpp);
+    HANDLE h=CreateFileW((path+L".txt").c_str(),GENERIC_WRITE,0,nullptr,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);
+    if(h==INVALID_HANDLE_VALUE)return false;WriteFile(h,header.data(),DWORD(header.size()),&written,nullptr);CloseHandle(h);
+    return ok;
+}
 bool prepareImageReadback(ID3D12Device* device, ID3D12Resource* texture, ImageReadback& result) {
     const auto desc = texture->GetDesc();
     if (!imageBytesPerPixel(desc.Format)) return false;

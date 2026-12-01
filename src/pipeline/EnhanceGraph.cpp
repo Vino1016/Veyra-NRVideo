@@ -58,6 +58,7 @@
 #include "veyra/ngx/NgxParameters.h"
 #include "veyra/ngx/NvOfSession.h"
 #include "veyra/guidance/AmdOpticalFlow.h"
+#include "veyra/pipeline/AmdFlowPyramid.h"
 #include "veyra/guidance/GpuDisOpticalFlow.h"
 
 extern "C" {
@@ -77,6 +78,19 @@ namespace {
 
 constexpr int64_t usPerSecond = 1000000;
 float uintBits(uint32_t v) { return std::bit_cast<float>(v); }
+// Veyra-AMD: VEYRA_AMD_FLOW_PYRAMID=1 replaces the FidelityFX block vectors by the phase-correlation
+// pyramid + temporal prediction field (AmdFlowPyramid).
+bool amdFlowPyramidRequested() { wchar_t v[4]{}; return GetEnvironmentVariableW(L"VEYRA_AMD_FLOW_PYRAMID",v,4)>0&&v[0]==L'1'; }
+// ADVICE-4: per-tile planes over the pyramid field, and XeSS reads their per-pixel motion directly
+bool amdFlowPlaneRequested() { wchar_t v[4]{}; return GetEnvironmentVariableW(L"VEYRA_AMD_FLOW_PLANE",v,4)>0&&v[0]==L'1'; }
+// Veyra-AMD: the thin-grow object mask goes to XeSS as a UI layer (VEYRA_AMD_THIN_UI=1 with VEYRA_AMD_THIN_GROW=1)
+bool amdThinUiRequested() { wchar_t v[4]{},g[4]{}; return GetEnvironmentVariableW(L"VEYRA_AMD_THIN_UI",v,4)>0&&v[0]==L'1'&&GetEnvironmentVariableW(L"VEYRA_AMD_THIN_GROW",g,4)>0&&g[0]==L'1'; }
+// Veyra-AMD: test override of the FG motion source (VEYRA_AMD_FG_MOTION=zero|flow), for A/B runs on a replay clip.
+void applyAmdFgMotionOverride(EnhanceGraphDesc& d) {
+    wchar_t v[8]{}; if(GetEnvironmentVariableW(L"VEYRA_AMD_FG_MOTION",v,8)==0)return;
+    if(v[0]==L'z')d.fgMotion=engine::MotionSource::Zero; else if(v[0]==L'f')d.fgMotion=engine::MotionSource::OpticalFlow; else return;
+    veyra::log::info("graph",std::format("VEYRA_AMD_FG_MOTION override: {}",v[0]==L'z'?"zero":"flow"));
+}
 // RTX Video SR passes. The final pass (SR input -> SR output) takes the second
 // quality under double SR; the first pass (source -> first result) exists only
 // there. Each pass runs its own family's runtime: NGX for the standard family,
@@ -814,6 +828,7 @@ bool EnhanceGraph::initialize(const EnhanceGraphDesc& desc, const std::atomic<bo
         veyra::log::info("graph","diagnostic SR motion override active; no product entry point enables this");
     }
     desc_ = desc;
+    applyAmdFgMotionOverride(desc_);
     desc_.videoSrQuality=engine::currentVideoSrQuality(desc.videoSrQuality);
     desc_.dualSrQuality=engine::currentVideoSrQuality(desc.dualSrQuality);
     lastSourceColor_={};tracker_={};prevValid_=false;fgHistorySkipped_=false;cadence_.reset();scene_.reset();sceneLastSourceId_=0;previousLuma_.clear();
@@ -1305,7 +1320,7 @@ bool EnhanceGraph::createResources()
         exclusionScratch_=makeTexture(context_.device(),workW_,workH_,outputFormat(),true);
         if(!exclusionScratch_)return false;
     }
-    if(presentSinkFg()&&(desc_.writesProtectedOutput()||hudProtect_||subtitleHold_)){
+    if(presentSinkFg()&&(desc_.writesProtectedOutput()||hudProtect_||subtitleHold_||amdThinUiRequested())){
         // The UI-only pass binds a spare UAV for the unused real output.
         if(!exclusionScratch_)exclusionScratch_=makeTexture(context_.device(),1,1,outputFormat(),true);
         if(!exclusionScratch_)return false;
@@ -1492,6 +1507,7 @@ bool EnhanceGraph::initZeroAndDepthTextures()
 
 bool EnhanceGraph::initNvof()
 {
+    amdPyr_.reset();amdPyrFrames_=0;amdZoneTintPass_={};   // Veyra-AMD object-5 (B3): no pyramid from an earlier initialisation
     if(desc_.stillImage){mvecSource_="single-image (no temporal motion)";return true;}
     // FSR needs external flow even with NR/SR and standalone guidance off.
     // Keep the zero-motion and VFG paths free of an unused optical-flow session.
@@ -1514,6 +1530,24 @@ bool EnhanceGraph::initNvof()
         if(!amdOf_->initialize(context_.device(),nvofW_,nvofH_))return false;
         nvofRawTex_=amdOf_->vectors();rawW_=amdOf_->width();rawH_=amdOf_->height();selectedGrid_=8;
         mvecSource_="amd-fidelityfx + photometric confidence";
+        amdRawVectors_=amdOf_->vectors();
+        if(amdFlowPyramidRequested()){
+            amdPyr_=std::make_unique<AmdFlowPyramid>();amdPyrFrames_=0;
+            if(amdPyr_->initialize(context_.device(),nvofW_,nvofH_,rawW_,rawH_,nvofInA_.Get(),nvofInB_.Get(),amdRawVectors_)){
+                nvofRawTex_=amdPyr_->output();mvecSource_+=" + flow pyramid";
+                if(amdFlowPlaneRequested()){
+                    if(amdPyr_->enablePlane(workW_,workH_))mvecSource_+=" + planes (XeSS motion)";
+                    else veyra::log::error("amd-of","flow planes unavailable");
+                }
+            }else amdPyr_.reset();
+            if(amdPyr_&&amdPyr_->objectMask()&&presentSinkFg()){
+                const auto d=amdPyr_->objectMask()->GetDesc();
+                for(auto& m:amdObjMask_){m=makeTexture(context_.device(),uint32_t(d.Width),d.Height,DXGI_FORMAT_R8_UNORM,false);if(!m)return false;}
+                for(auto& c:amdObjConf_){c=makeTexture(context_.device(),1,1,DXGI_FORMAT_R32G32B32A32_FLOAT,false);if(!c)return false;}
+                amdObjFlowW_=amdPyr_->flowWidth();amdObjFlowH_=amdPyr_->flowHeight();
+            }
+            veyra::log::info("amd-of",std::format("flow pyramid (phase correlation 1024 + windows 512/256/128/64 + temporal) {}",amdPyr_?"enabled":"unavailable"));
+        }
         return true;
     }
     nvof_ = std::make_unique<ngx::NvOfSession>();
@@ -2564,6 +2598,8 @@ void EnhanceGraph::setNrReuseLevel(unsigned level)
 bool EnhanceGraph::createComputePasses()
 {
     std::vector<uint8_t> cs;
+    // Veyra-AMD: VEYRA_AMD_ZONE_DEBUG tint of the real frame (AmdZoneTint.hlsl); slots: per parity zone SRV, frame UAV
+    if(amdPyr_&&amdPyr_->zoneDebug()&&(!amdZoneTintPass_.loadShader("AmdZoneTint.dxil",cs)||!amdZoneTintPass_.create(context_.device(),cs,4,1,1,12)))return false;
     if((desc_.writesProtectedOutput()||exclusionUi_[0])&&(!exclusionPass_.loadShader("EffectExclusion.dxil",cs)||
        !exclusionPass_.create(context_.device(),cs,kOutputPoolSlots*24,10,2,36,0,true)))return false;
     for(auto& instance:additionalColorInstances_)if(instance&&!instance->createPass(context_.device()))return false;
@@ -3033,6 +3069,12 @@ bool EnhanceGraph::createViews()
         uc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
         context_.device()->CreateUnorderedAccessView(confTex_.Get(), nullptr, &uc, cpu(densifyPass_, 6));
     }
+    if(amdZoneTintPass_.heap){
+        for(unsigned p=0;p<2;++p){
+            if(viewsTex)stagedSrv(amdPyr_->zoneGrid(),DXGI_FORMAT_R8_UNORM,amdZoneTintPass_,p*2);
+            if(viewsUav)makeUav(context_.device(),videoFrame_[p].Get(),outputFormat(),cpu(amdZoneTintPass_,p*2+1));
+        }
+    }
     if(exclusionPass_.heap){
         const unsigned outputs=desc_.writesProtectedOutput()&&fgEnabled_&&!presentSinkFg()?kOutputPoolSlots:2;
         for(unsigned output=0;output<outputs;++output){
@@ -3046,7 +3088,7 @@ bool EnhanceGraph::createViews()
                     stagedSrv(videoFrame_[output<2?1-raw:raw].Get(),outputFormat(),exclusionPass_,base+2);
                     stagedSrv(hudProtect_?hudProtect_->mask(raw):nullptr,DXGI_FORMAT_R8G8B8A8_UNORM,exclusionPass_,base+3);
                     stagedSrv(hudLock_?hudLock_->stillState():nullptr,DXGI_FORMAT_R16G16_FLOAT,exclusionPass_,base+4);
-                    stagedSrv(hudLock_?hudLock_->dynamicMask():nullptr,DXGI_FORMAT_R8_UNORM,exclusionPass_,base+5);
+                    stagedSrv(hudLock_?hudLock_->dynamicMask():amdPyr_&&amdPyr_->uiMask()?amdPyr_->uiMask():nullptr,DXGI_FORMAT_R8_UNORM,exclusionPass_,base+5);
                     stagedSrv(sourceReferences_[1-raw].Get(),DXGI_FORMAT_R16G16B16A16_FLOAT,exclusionPass_,base+6);
                     stagedSrv(hudProtect_?hudProtect_->mask(1-raw):nullptr,DXGI_FORMAT_R8G8B8A8_UNORM,exclusionPass_,base+7);
                     stagedSrv(subtitleHold_?subtitleHold_->maskTexture(raw):nullptr,DXGI_FORMAT_R16_FLOAT,exclusionPass_,base+8);
@@ -3237,6 +3279,11 @@ void EnhanceGraph::composeExclusion(ID3D12GraphicsCommandList* list,unsigned out
     auto* destination=!generated&&exclusionVideo_[output]?exclusionVideo_[output].Get():exclusionScratch_.Get();
     auto* original=sourceReferences_[rawParity].Get();
     auto* held=videoFrame_[generated?rawParity:1-rawParity].Get();
+    // Veyra-AMD (VEYRA_AMD_THIN_UI): the thin-grow object mask (one texel per 8x8 block) restores the source
+    // frame through the dynamic HUD mask input, as the local protection does for a moving HUD
+    ID3D12Resource* objectMask=ui&&!hudLock_&&amdPyr_?amdPyr_->uiMask():nullptr;
+    // Veyra-AMD THIN_UI: the object goes into the XeSS UI layer as the enhanced frame (premultiplied, alpha = mask),
+    // not the raw source - sourceReferences_ is only filled when comparison retains references (else black).
     const bool rawHud=desc_.restoresHud();
     const bool overlayHud=hudProtect_&&(ui||rawHud);
     const unsigned hudParity=newerHud?1-rawParity:rawParity;
@@ -3252,6 +3299,7 @@ void EnhanceGraph::composeExclusion(ID3D12GraphicsCommandList* list,unsigned out
     if(ui)tracker_.transition(list,exclusionUi_[rawParity].Get(),write);
     if(overlayHud)tracker_.transition(list,hudProtect_->mask(hudParity),read);
     if(rawHud&&newerHud)tracker_.transition(list,sourceReferences_[hudParity].Get(),read);
+    if(objectMask){tracker_.transition(list,original,read);tracker_.transition(list,objectMask,read);}
     if(rawHud&&hudLock_){
         tracker_.transition(list,hudLock_->stillState(),read);
         if(hudLock_->dynamicMask())tracker_.transition(list,hudLock_->dynamicMask(),read);
@@ -3277,7 +3325,7 @@ void EnhanceGraph::composeExclusion(ID3D12GraphicsCommandList* list,unsigned out
         tracker_.transition(list,subtitleHold_->maskTexture(hudParity),read);
     }
     constants[28]=uintBits(rawHud&&hudLock_&&desc_.hudLock?1u:0u);
-    constants[29]=uintBits(rawHud&&hudLock_?hudLock_->dynamicCell():0u);
+    constants[29]=uintBits(rawHud&&hudLock_?hudLock_->dynamicCell():objectMask?std::max(1u,workW_/uint32_t(objectMask->GetDesc().Width)):0u);
     const auto base=(output*2+rawParity)*12;
     exclusionPass_.bind(list,constants,gpuHandleOf(exclusionPass_,base).ptr,gpuHandleOf(exclusionPass_,base+10).ptr);
     list->Dispatch((workW_+15)/16,(workH_+15)/16,1);
@@ -3294,6 +3342,7 @@ void EnhanceGraph::composeExclusion(ID3D12GraphicsCommandList* list,unsigned out
     if(subtitleHold_&&(rawHud||ui))tracker_.transition(list,subtitleHold_->maskTexture(hudParity),common);
     if(overlayHud)tracker_.transition(list,hudProtect_->mask(hudParity),common);
     if(rawHud&&newerHud)tracker_.transition(list,sourceReferences_[hudParity].Get(),common);
+    if(objectMask){tracker_.transition(list,objectMask,common);if(!desc_.writesProtectedOutput())tracker_.transition(list,original,common);}
     if(rawHud&&hudLock_){
         tracker_.transition(list,hudLock_->stillState(),common);
         if(hudLock_->dynamicMask())tracker_.transition(list,hudLock_->dynamicMask(),common);
@@ -3417,6 +3466,7 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
     for(unsigned i=parity;i<kGeneratedPoolSlots;i+=2)if(!generatedLeases_[i].expired()){veyra::log::error("frame-pool","generated subframe still leased; refusing overwrite");return false;}
     if (graphOff) {
         prevPtsMs_ = ptsMs;
+        amdPyrFrames_=0;   // Veyra-AMD object-6 (audit 1.3): frames without the graph break the pyramid's history
         prevValid_ = true;
         ++realFrameIndex_;
         out.realFrameIndex = realFrameIndex_;
@@ -4104,6 +4154,19 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
             if(!flowRefine_||!haveFlow)gpuTimer_.mark(list,GpuStage::Flow,true);
             }
             if(haveFlow) {
+                if(amdPyr_){
+                    tracker_.transition(list,amdRawVectors_,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                    tracker_.transition(list,nvofInA_.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                    tracker_.transition(list,nvofInB_.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                    tracker_.transition(list,amdPyr_->output(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                    // object-5 (audit B1): dispatch runs only with flow (not on a reset / scene-cut frame); the frame counter is
+                    // cleared on that frame below, so the next pair is a first pair (no temporal candidate, memory forgotten)
+                    const bool temporal=amdPyrFrames_>0;
+                    amdPyr_->dispatch(list,temporal);
+                    ++amdPyrFrames_;
+                    tracker_.transition(list,amdPyr_->output(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                    tracker_.transition(list,amdRawVectors_,D3D12_RESOURCE_STATE_COMMON);
+                }
                 if(amdOf_)tracker_.transition(list,amdOf_->sceneChanges(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                 tracker_.transition(list,nvofRawTex_.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                 tracker_.transition(list,nvofCostTex_.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -4835,7 +4898,7 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
         tracker_.transition(list,sourceReferences_[parity].Get(),D3D12_RESOURCE_STATE_COMMON);
     }
     auto* fgMotion=desc_.fgMotionProbe?desc_.fgMotionProbe:
-        haveFlow&&desc_.fgUsesFlow()?(flowRefine_?fgBaseFlow_.Get():baseFlow_.Get()):nrZeroMotion_.Get();
+        haveFlow&&desc_.fgUsesFlow()?(amdPyr_&&amdPyr_->motion()?amdPyr_->motion():flowRefine_?fgBaseFlow_.Get():baseFlow_.Get()):nrZeroMotion_.Get();
     if(hudProtect_){
         const bool useFgFlow=haveFlow&&desc_.fgUsesFlow()&&!desc_.fgMotionProbe;
         hudProtect_->prepare(list,tracker_,gpuTimer_,parity,reset||!prevValid_,useFgFlow,ring_->fence());
@@ -4852,6 +4915,21 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
         list->CopyResource(presentMotion_[parity].Get(),input);
         tracker_.transition(list,input,D3D12_RESOURCE_STATE_COMMON);
         tracker_.transition(list,presentMotion_[parity].Get(),D3D12_RESOURCE_STATE_COMMON);
+        if(amdObjMask_[parity]&&amdPyr_&&amdPyr_->objectMask()){
+            auto* m=amdPyr_->objectMask();
+            tracker_.transition(list,m,D3D12_RESOURCE_STATE_COPY_SOURCE);
+            tracker_.transition(list,amdObjMask_[parity].Get(),D3D12_RESOURCE_STATE_COPY_DEST);
+            list->CopyResource(amdObjMask_[parity].Get(),m);
+            tracker_.transition(list,m,D3D12_RESOURCE_STATE_COMMON);
+            tracker_.transition(list,amdObjMask_[parity].Get(),D3D12_RESOURCE_STATE_COMMON);
+            if(auto* c=amdPyr_->objectConfidence();c&&amdObjConf_[parity]){
+                tracker_.transition(list,c,D3D12_RESOURCE_STATE_COPY_SOURCE);
+                tracker_.transition(list,amdObjConf_[parity].Get(),D3D12_RESOURCE_STATE_COPY_DEST);
+                list->CopyResource(amdObjConf_[parity].Get(),c);
+                tracker_.transition(list,c,D3D12_RESOURCE_STATE_COMMON);
+                tracker_.transition(list,amdObjConf_[parity].Get(),D3D12_RESOURCE_STATE_COMMON);
+            }
+        }
         // Zero guidance still has valid source history. Marking it invalid
         // would reset XeSS on every frame and suppress interpolation.
         presentMotionValid_[parity]=(desc_.fgUsesFlow()&&!desc_.fgMotionProbe?haveFlow:prevValid_)&&!reset;
@@ -4930,6 +5008,21 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
     }
     // Live HUD Lock learns from this real frame against the previous one (enhanced colours).
     if(hudLock_&&!hudLock_->update(list,tracker_,parity,!prevValid_))veyra::log::warn("hud-lock","update skipped");
+    if(amdZoneTintPass_.heap&&amdPyr_){
+        // VEYRA_AMD_ZONE_DEBUG: tint the zone the motion field treats as the object
+        float ell[3]{};const bool centre=amdPyr_->centerZero(ell);
+        const unsigned mode=(amdPyr_->zoneGridValid()?1u:0u)|(centre?2u:0u);
+        if(mode){
+            tracker_.transition(list,amdPyr_->zoneGrid(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            tracker_.transition(list,videoFrame_[parity].Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            const float tc[12]={uintBits(workW_),uintBits(workH_),uintBits(amdPyr_->gridWidth()),uintBits(amdPyr_->gridHeight()),uintBits(mode),
+                ell[0],ell[1],ell[2],uintBits(amdPyr_->flowWidth()),uintBits(amdPyr_->flowHeight()),0,0};
+            amdZoneTintPass_.bind(list,tc,gpuHandleOf(amdZoneTintPass_,parity*2).ptr,gpuHandleOf(amdZoneTintPass_,parity*2+1).ptr);
+            list->Dispatch((workW_+15)/16,(workH_+15)/16,1);
+            tracker_.transition(list,videoFrame_[parity].Get(),D3D12_RESOURCE_STATE_COMMON);
+            tracker_.transition(list,amdPyr_->zoneGrid(),D3D12_RESOURCE_STATE_COMMON);
+        }
+    }
     composeExclusion(list,parity,parity,exclusionUi_[parity]!=nullptr,!reset&&prevValid_);
     if(!runFg)gpuTimer_.resolve(list);
     if (!submitGraph(slot)) return false;
@@ -5123,6 +5216,7 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
     if(gpuDirectFrame)gpuDirectFrame->gpuRead(context_.fence(),uploadFences_[parity]);
 
     prevPtsMs_ = ptsMs;
+    if(reset||!prevValid_)amdPyrFrames_=0;   // Veyra-AMD object-5 (B1) / object-6 (1.3): a reset / scene cut restarts the pyramid's history
     prevValid_ = true;
     ++realFrameIndex_;
     out.realFrameIndex = realFrameIndex_;
@@ -5536,8 +5630,10 @@ void EnhanceGraph::shutdown()
         featuresReleased=featuresReleased&&safe&&result==uint64_t(NVSDK_NGX_Result_Success)&&seh==0;layer->setHandle(nullptr);
     }
     gpuDis_.reset();
+    amdPyr_.reset();amdPyrFrames_=0;amdZoneTintPass_={};   // Veyra-AMD object-5 (B3)
     amdOf_.reset();
     for(auto& motion:presentMotion_)motion.Reset();
+    for(auto& m:amdObjMask_)m.Reset();for(auto& c:amdObjConf_)c.Reset();amdObjFlowW_=amdObjFlowH_=0;
     if(fsrSrBackend_){fsrSrBackend_->release();fsrSrBackend_.reset();}
     if(firstFsrSrBackend_){firstFsrSrBackend_->release();firstFsrSrBackend_.reset();}
     xessSrBackend_.reset();
@@ -5573,6 +5669,7 @@ void EnhanceGraph::shutdown()
     }
     nvofCostTex_.Reset();
     nvofRawTex_.Reset();
+    amdRawVectors_=nullptr;
     nvofReverseCostTex_.Reset();nvofReverseTex_.Reset();
     nvofInB_.Reset();
     nvofInA_.Reset();
@@ -5729,3 +5826,5 @@ void EnhanceGraph::shutdown()
 }
 
 } // namespace veyra::pipeline
+
+ID3D12Resource* veyra::pipeline::EnhanceGraph::amdPlaneMotion() const { return amdPyr_ ? amdPyr_->motion() : nullptr; }

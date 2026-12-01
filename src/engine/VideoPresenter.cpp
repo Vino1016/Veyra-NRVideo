@@ -2,6 +2,7 @@
 #include "veyra/engine/DoviCurveAdapter.h" // custom: Dolby Vision level 1 -> curve
 #include "veyra/engine/PresentationGeometry.h"
 #include "veyra/pipeline/EnhanceGraph.h"
+#include "veyra/pipeline/AmdFlowPyramid.h"
 #include "veyra/gfx/D3D12DeviceContext.h"
 #include "veyra/gfx/CommandSlotRing.h"
 #include "veyra/sink/ImageExportSink.h"
@@ -43,9 +44,32 @@ bool createPresentationPasses(gfx::D3D12DeviceContext& ctx,pipeline::EnhanceGrap
     auto& motion=opening.motion;
     if(!pipeline::loadShaderBytes("PresentMotion.dxil",cs)||!motion.create(ctx.device(),cs,4,1,1,16))return false;
     const auto heap=motion.heap->GetCPUDescriptorHandleForHeapStart();
+    // Veyra-AMD experiment: VEYRA_AMD_XESS_LOWMV=<2|4> gives XeSS low-res motion (work size / n, sampled at the low-res
+    // pixel centres by PresentMotion, values in low-res px) and a depth of the same size; VEYRA_AMD_XESS_DEPTH_OBJ=1
+    // makes that depth 0.1 on the exact object blocks of the thin-part growth and 0.9 elsewhere (any MV size).
+    uint32_t lowDiv=1;
+    if(wchar_t v[4]{};GetEnvironmentVariableW(L"VEYRA_AMD_XESS_LOWMV",v,4)>0&&(v[0]==L'2'||v[0]==L'4'))lowDiv=uint32_t(v[0]-L'0');
+    const bool depthObject=pipeline::amdEnvFlag(L"VEYRA_AMD_XESS_DEPTH_OBJ");   // object-5 (B8): the same parse as the pyramid
+    const uint32_t mvW=(graph.workWidth()+lowDiv-1)/lowDiv,mvH=(graph.workHeight()+lowDiv-1)/lowDiv;
+    if(lowDiv>1||depthObject){
+        std::vector<uint8_t> dcs;
+        if(!pipeline::loadShaderBytes("AmdXessDepth.dxil",dcs)||!opening.amdDepth.create(ctx.device(),dcs,6,2,1,8))return false;
+        for(unsigned i=0;i<2;++i){
+            auto& d=opening.amdDepthTextures[i];
+            d=pipeline::makeTexture(ctx.device(),mvW,mvH,DXGI_FORMAT_R32_FLOAT,true);
+            if(!d)return false;
+            d->SetName(L"Veyra-AMD XeSS depth");
+            pipeline::makeSrv(ctx.device(),depthObject?graph.amdObjectMask(i):nullptr,DXGI_FORMAT_R8_UNORM,pipeline::cpuHandleOf(opening.amdDepth,i*3));
+            pipeline::makeSrv(ctx.device(),depthObject?graph.amdObjectConfidence(i):nullptr,DXGI_FORMAT_R32G32B32A32_FLOAT,pipeline::cpuHandleOf(opening.amdDepth,i*3+1));
+            pipeline::makeUav(ctx.device(),d.Get(),DXGI_FORMAT_R32_FLOAT,pipeline::cpuHandleOf(opening.amdDepth,i*3+2));
+        }
+        opening.amdDepthObject=depthObject&&graph.amdObjectMask(0)&&graph.amdObjectMask(1);
+        veyra::log::info("present",std::format("Veyra-AMD: XeSS motion {}x{} (1/{}), depth {}",mvW,mvH,lowDiv,
+            opening.amdDepthObject?"object 0.1 / background 0.9":depthObject?"constant 0.9 (object mask unavailable)":"constant 0.9"));
+    }
     for(unsigned i=0;i<2;++i){
         auto& texture=opening.motionTextures[i];
-        texture=pipeline::makeTexture(ctx.device(),graph.workWidth(),graph.workHeight(),DXGI_FORMAT_R16G16_FLOAT,true);
+        texture=pipeline::makeTexture(ctx.device(),mvW,mvH,DXGI_FORMAT_R16G16_FLOAT,true);
         if(!texture)return false;
         texture->SetName(L"Veyra XeSS display motion");
         pipeline::makeSrv(ctx.device(),graph.presentMotion(i),DXGI_FORMAT_R16G16_FLOAT,{heap.ptr+size_t(i*2)*motion.increment});
@@ -166,6 +190,7 @@ bool VideoPresenter::open(gfx::D3D12DeviceContext& ctx,HWND window,pipeline::Enh
     if(sink_.xess()){
         presentMotionPass_=std::move(opening.motion);
         presentMotion_=std::move(opening.motionTextures);
+        amdDepthPass_=std::move(opening.amdDepth);amdDepth_=std::move(opening.amdDepthTextures);amdDepthObject_=opening.amdDepthObject;
     }
     // Field 2026-10-09: HDR application FG flashes on an RTX5090 while the
     // pixel-copy diagnostic does not. This is a compatibility candidate, not
@@ -637,9 +662,35 @@ bool VideoPresenter::present(gfx::D3D12DeviceContext& ctx,gfx::CommandSlotRing& 
                 widthRatio,1.0f/prevWidthRatio,0,0};
             const auto& motionPass=mappedWidth?adaptiveMotionPass_:presentMotionPass_;
             motionPass.bind(list,mapping,pipeline::gpuHandleOf(motionPass,slot*2).ptr,pipeline::gpuHandleOf(motionPass,slot*2+1).ptr);
-            list->Dispatch((graph.workWidth()+7)/8,(graph.workHeight()+7)/8,1);
+            {const auto md=mapped->GetDesc();list->Dispatch((uint32_t(md.Width)+7)/8,(md.Height+7)/8,1);}   // Veyra-AMD object-3: at the motion size (LOWMV)
             states.transition(list,mapped,D3D12_RESOURCE_STATE_COMMON);
             states.transition(list,motion,D3D12_RESOURCE_STATE_COMMON);
+            if(amdDepth_[slot%2]){
+                // Veyra-AMD XeSS depth experiment: depth at the motion size, the object near when its mask is bound.
+                auto* amdDepth=amdDepth_[slot%2].Get();
+                // object-3: the object depth only for a continuous frame and the plain full-window view (fit 1:1, centred, no turn,
+                // no adaptive width); the depth pass does not follow PresentMotion's view mapping. Else a flat 0.9.
+                const bool plainView=!mappedWidth&&view.quarterTurns()==0&&std::abs(view.centerX-.5f)<1e-4f&&std::abs(view.centerY-.5f)<1e-4f&&
+                    std::abs(renderW-float(rc.right))<.5f&&std::abs(renderH-float(rc.bottom))<.5f;
+                if(amdDepthObject_&&int(plainView)!=amdPlainViewLogged_){
+                    veyra::log::info("present",plainView?"Veyra-AMD: object depth on (plain full-window view)":"Veyra-AMD: object depth off, flat 0.9 (the view is zoomed, panned, turned or letterboxed)");
+                    amdPlainViewLogged_=int(plainView);
+                }
+                auto* mask=amdDepthObject_&&!reset&&plainView?graph.amdObjectMask(slot):nullptr;
+                auto* conf=mask?graph.amdObjectConfidence(slot):nullptr;
+                const auto dd=amdDepth->GetDesc();
+                if(mask)states.transition(list,mask,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                if(conf)states.transition(list,conf,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                states.transition(list,amdDepth,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                const float dc[8]={float(dd.Width),float(dd.Height),mask?float(mask->GetDesc().Width):0.f,mask?float(mask->GetDesc().Height):0.f,
+                    float(graph.amdObjectFlowW()),float(graph.amdObjectFlowH()),mask?1.f:0.f,conf?1.f:0.f};
+                amdDepthPass_.bind(list,dc,pipeline::gpuHandleOf(amdDepthPass_,(slot%2)*3).ptr,pipeline::gpuHandleOf(amdDepthPass_,(slot%2)*3+2).ptr);
+                list->Dispatch((uint32_t(dd.Width)+15)/16,(dd.Height+15)/16,1);
+                states.transition(list,amdDepth,D3D12_RESOURCE_STATE_COMMON);
+                if(mask)states.transition(list,mask,D3D12_RESOURCE_STATE_COMMON);
+                if(conf)states.transition(list,conf,D3D12_RESOURCE_STATE_COMMON);
+                depth=amdDepth;
+            }
             // No graph work or resource reuse may occur between tagging and
             // Present. XeSS transitions from/to COMMON on this same queue.
             // This timer covers application commands, not provider execution.
@@ -820,7 +871,7 @@ void VideoPresenter::close(){
     hasPresented_=false;gpuTimer_.close();compositeTarget_.Reset();exclusionUiTarget_.Reset();exclusionHudlessTarget_.Reset();exclusionUiEnabled_=false;copyBeforePresent_=copyEligible_=false;rtvs_.Reset();
     probeStats_.Reset();probeReadback_.Reset();probeCpuViews_.Reset();probePass_={};probePending_=false;probeFailed_=false;probeNext_={};probeCurve_={};probeIdentity_={};liveCoverage_={};pass_={};sink_.shutdown();
     adaptiveBlit_.Reset();adaptiveMotionPass_={};adaptivePassesAttempted_=false;
-    presentMotionPass_={};presentMotion_={};previousXessWidth_=previousXessHeight_=0;
+    presentMotionPass_={};presentMotion_={};amdDepthPass_={};amdDepth_={};amdDepthObject_=false;previousXessWidth_=previousXessHeight_=0;
     presentationRing_.shutdown();presentationFence_.Reset();presentationQueue_.Reset();
     if(presentationEvent_){CloseHandle(presentationEvent_);presentationEvent_=nullptr;}
     presentationDevice_=nullptr;presentationFormat_=DXGI_FORMAT_UNKNOWN;window_=nullptr;temporarySurface_=nullptr;

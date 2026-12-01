@@ -2549,7 +2549,17 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
                         status(message);
                     };
                     drainLivePresentation();
-                    if(graph->hdrOutput()){auto hdrPath=std::filesystem::path(save);hdrPath.replace_extension(L".jxr");if(sink::saveHdrScreenshot(hdrPath.wstring(),ctx,ring,graph->videoFrameResource(out.videoSlot)))saved(hdrPath.wstring(),L"HDR截图已保存："+hdrPath.wstring());else status(L"HDR截图保存失败，请查看日志",false);}else if(!sink::readRgba8(ctx,ring,graph->videoFrameResource(out.videoSlot),result)||!sink::saveImage(save,result,e==L".jpg"||e==L".jpeg",isImage?sink::ImageAlpha::Preserve:sink::ImageAlpha::Opaque))status(L"保存失败（目标文件可能已存在），播放已保留",false);else{saved(save,L"图片已保存："+save);veyra::log::info("image-save",std::format("saved extent={}x{} revision={}",gd.workWidth,gd.workHeight,options.settings.revision));}}
+                    if(graph->hdrOutput()){auto hdrPath=std::filesystem::path(save);hdrPath.replace_extension(L".jxr");if(sink::saveHdrScreenshot(hdrPath.wstring(),ctx,ring,graph->videoFrameResource(out.videoSlot)))saved(hdrPath.wstring(),L"HDR截图已保存："+hdrPath.wstring());else status(L"HDR截图保存失败，请查看日志",false);}else if(!sink::readRgba8(ctx,ring,graph->videoFrameResource(out.videoSlot),result)||!sink::saveImage(save,result,e==L".jpg"||e==L".jpeg",isImage?sink::ImageAlpha::Preserve:sink::ImageAlpha::Opaque))status(L"保存失败（目标文件可能已存在），播放已保留",false);else{saved(save,L"图片已保存："+save);veyra::log::info("image-save",std::format("saved extent={}x{} revision={}",gd.workWidth,gd.workHeight,options.settings.revision));}
+                    // Veyra-AMD: with VEYRA_AMD_FLOW_DUMP=1 the screenshot also dumps the motion path.
+                    if(wchar_t flag[4]{};GetEnvironmentVariableW(L"VEYRA_AMD_FLOW_DUMP",flag,4)&&flag[0]==L'1'){
+                        const auto dir=std::filesystem::path(save).replace_extension(L".flowdump");std::filesystem::create_directories(dir);unsigned dumped=0;
+                        for(const auto& entry:graph->diagnosticMotionDump()){
+                            const auto name=std::wstring(entry.name,entry.name+std::strlen(entry.name));
+                            if(sink::dumpTextureRaw(ctx,ring,entry.resource,entry.state,(dir/name).wstring()))++dumped;
+                            else veyra::log::warn("flow-dump",std::format("failed {}",entry.name));
+                        }
+                        veyra::log::info("flow-dump",std::format("dumped={} work={}x{} flow={}x{} mvec={}",dumped,gd.workWidth,gd.workHeight,graph->flowWidth(),graph->flowHeight(),graph->mvecSource()));
+                    }}
                     catch(const std::exception& e){veyra::log::warn("image-save",std::format("save exception; retaining session: {}",e.what()));status(L"保存异常，播放已保留；可再次保存",false);}}
                 if(captureStarting||capturePreparation.pending()){
                     // Audio settings may be edited while the model is loading.
