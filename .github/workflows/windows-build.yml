@@ -71,14 +71,24 @@ jobs:
       - name: Build FidelityFX SDK 1.1.4 Optical Flow static libraries
         run: |
           $sdkDir = (Resolve-Path third_party_local/amd/FidelityFX-SDK/sdk).Path
-          cmake -S $sdkDir -B C:\ffx114-build -G "Visual Studio 17 2022" -A x64 `
+          # The DX12 backend's shaders include opticalflow/*.h through -I <sdk>/include/FidelityFX/gpu.
+          $ofInclude = Join-Path $sdkDir 'include\FidelityFX\gpu\opticalflow'
+          if (-not (Test-Path -LiteralPath (Join-Path $ofInclude 'ffx_opticalflow_callbacks_hlsl.h') -PathType Leaf)) {
+            Get-ChildItem -LiteralPath (Join-Path $sdkDir 'include\FidelityFX\gpu') -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName
+            throw "FidelityFX 1.1.4 optical flow shader headers missing under $ofInclude"
+          }
+          # Build inside the SDK tree (as its BuildFidelityFXSDK.bat does): FidelityFX_SC runs with the
+          # build directory as its working directory, and a build directory on another drive (C: vs the
+          # D: checkout) leaves the shader include paths unresolved.
+          $ffxBuild = Join-Path $sdkDir 'build'
+          cmake -S $sdkDir -B $ffxBuild -G "Visual Studio 17 2022" -A x64 -Wno-dev `
             -DFFX_API_BACKEND=DX12_X64 `
             -DFFX_API_DX12=ON `
             -DFFX_ALL=OFF `
             -DFFX_OF=ON `
             -DFFX_AUTO_COMPILE_SHADERS=ON `
             -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
-          cmake --build C:\ffx114-build --config Release --parallel --target ffx_opticalflow_x64 ffx_backend_dx12_x64
+          cmake --build $ffxBuild --config Release --parallel --target ffx_opticalflow_x64 ffx_backend_dx12_x64
           foreach ($lib in 'ffx_opticalflow_x64.lib', 'ffx_backend_dx12_x64.lib') {
             $libPath = Join-Path $sdkDir "bin\ffx_sdk\$lib"
             if (-not (Test-Path -LiteralPath $libPath -PathType Leaf)) { throw "Missing FidelityFX 1.1.4 library: $libPath" }
