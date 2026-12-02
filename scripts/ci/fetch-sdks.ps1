@@ -13,6 +13,7 @@ $PSNativeCommandUseErrorActionPreference = $true
 $pins = @(
     @{ Name = 'NVIDIA DLSS SDK 310.9.16';      Repo = 'NVIDIA/DLSS';                              Commit = '9981c6350dc58c0ce21f024fd65e31e851c31689' },
     @{ Name = 'Intel XeSS SDK 3.0.2';         Repo = 'intel/xess';                               Commit = '8fe81bdbbaf00b3c1b733fd0d830c333dc84e6f0' },
+    @{ Name = 'AMD FidelityFX SDK 1.1.4';     Repo = 'GPUOpen-LibrariesAndSDKs/FidelityFX-SDK'; Commit = 'c6efa6bf7f2027b3ec94f28578bb5965eabb9e55'; Key = 'FidelityFX-SDK-1.1.4' },
     @{ Name = 'AMD FidelityFX SDK 2.4.0';     Repo = 'GPUOpen-LibrariesAndSDKs/FidelityFX-SDK'; Commit = '7539ae8b6568ad29ed78a753404351daf3b5cca7' },
     @{ Name = 'AMD AMF SDK 1.5.3 headers';    Repo = 'GPUOpen-LibrariesAndSDKs/AMF';             Commit = '57ee0cfb0e1a08d9041f77435653794c1b012be0' },
     @{ Name = 'nv-codec-headers n13.0.19.1';  Repo = 'FFmpeg/nv-codec-headers';                  Commit = '88fee5c37318c991a8762d423530f91681e32e3a' },
@@ -44,10 +45,12 @@ function Copy-Tree([string]$From, [string]$To) {
 New-Item -ItemType Directory -Force -Path $WorkRoot | Out-Null
 $src = @{}
 foreach ($p in $pins) {
-    $dir = Join-Path $WorkRoot (($p.Repo -split '/')[1])
+    $key = if ($p['Key']) { $p['Key'] } else { $p.Repo }
+    $dirName = if ($p['Key']) { $p['Key'] } else { ($p.Repo -split '/')[1] }
+    $dir = Join-Path $WorkRoot $dirName
     Write-Host "Fetching $($p.Repo) @ $($p.Commit)"
     Get-Pinned $p.Repo $p.Commit $dir
-    $src[$p.Repo] = $dir
+    $src[$key] = $dir
 }
 $tpl = Join-Path $VeyraRoot 'third_party_local'
 
@@ -56,6 +59,8 @@ Copy-Tree (Join-Path $src['NVIDIA/DLSS'] 'include') (Join-Path $dlss 'include')
 Copy-Tree (Join-Path $src['NVIDIA/DLSS'] 'lib') (Join-Path $dlss 'lib')
 
 Copy-Tree (Join-Path $src['intel/xess'] 'inc') (Join-Path $tpl 'intel/xess-3.0.2/inc')
+
+Copy-Tree (Join-Path $src['FidelityFX-SDK-1.1.4'] 'sdk') (Join-Path $tpl 'amd/FidelityFX-SDK/sdk')
 
 $ffxSrc = Join-Path $src['GPUOpen-LibrariesAndSDKs/FidelityFX-SDK'] 'Kits/FidelityFX'
 foreach ($sub in 'api', 'framegeneration', 'upscalers') {

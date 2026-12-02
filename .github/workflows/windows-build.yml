@@ -68,6 +68,22 @@ jobs:
         with:
           arch: x64
 
+      - name: Build FidelityFX SDK 1.1.4 Optical Flow static libraries
+        run: |
+          $sdkDir = (Resolve-Path third_party_local/amd/FidelityFX-SDK/sdk).Path
+          cmake -S $sdkDir -B C:\ffx114-build -G "Visual Studio 17 2022" -A x64 `
+            -DFFX_API_BACKEND=DX12_X64 `
+            -DFFX_API_DX12=ON `
+            -DFFX_ALL=OFF `
+            -DFFX_OF=ON `
+            -DFFX_AUTO_COMPILE_SHADERS=ON `
+            -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+          cmake --build C:\ffx114-build --config Release --parallel --target ffx_opticalflow_x64 ffx_backend_dx12_x64
+          foreach ($lib in 'ffx_opticalflow_x64.lib', 'ffx_backend_dx12_x64.lib') {
+            $libPath = Join-Path $sdkDir "bin\ffx_sdk\$lib"
+            if (-not (Test-Path -LiteralPath $libPath -PathType Leaf)) { throw "Missing FidelityFX 1.1.4 library: $libPath" }
+          }
+
       - name: Restore cargo-c
         id: cargo-c-cache
         uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
@@ -113,29 +129,42 @@ jobs:
         uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: C:\vcache
-          key: vcpkg-${{ env.VCPKG_COMMIT }}-${{ env.OVERLAY_HASH }}-v1
+          key: vcpkg-${{ env.VCPKG_COMMIT }}-${{ env.OVERLAY_HASH }}-v2
+          restore-keys: |
+            vcpkg-${{ env.VCPKG_COMMIT }}-${{ env.OVERLAY_HASH }}-v1
 
-      - name: Build FFmpeg 9.0.2 (slices256, deinterlace, D3D12VA reference pool), dav1d, zlib and libass
+      - name: Build FFmpeg 9.0.2 (slices256, deinterlace, D3D12VA reference pool), dav1d, zlib, libass and static OpenSSL
         env:
           VCPKG_BINARY_SOURCES: clear;files,C:\vcache,readwrite
           VCPKG_DISABLE_METRICS: '1'
         run: |
           New-Item -ItemType Directory -Force C:\vcache | Out-Null
           # --classic: vcpkg.json in the repo root would otherwise force manifest mode.
-          C:\v\vcpkg.exe install --classic --overlay-ports=C:\vcpkg-overlay --clean-after-build `
-            'ffmpeg[core,avcodec,avformat,avfilter,swresample,swscale,dav1d,zlib]:x64-windows' `
-            'libass:x64-windows-static'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $ok = $false
+          for ($try = 1; $try -le 3; $try++) {
+            C:\v\vcpkg.exe install --classic --overlay-ports=C:\vcpkg-overlay --clean-after-build `
+              'ffmpeg[core,avcodec,avformat,avfilter,swresample,swscale,dav1d,zlib]:x64-windows' `
+              'libass:x64-windows-static' `
+              'openssl:x64-windows-static'
+            if ($LASTEXITCODE -eq 0) { $ok = $true; break }
+            Write-Warning "vcpkg install attempt $try failed with exit code $LASTEXITCODE; retrying..."
+            Start-Sleep -Seconds 5
+          }
+          $PSNativeCommandUseErrorActionPreference = $true
+          if (-not $ok) { throw 'vcpkg install failed after 3 attempts' }
           $list = C:\v\vcpkg.exe list --classic
           $list | Set-Content -Encoding utf8 C:\vcpkg-list.txt
           $list | Write-Host
           if (-not ($list -match '^ffmpeg:x64-windows')) { throw 'ffmpeg not installed' }
+          if (-not ($list -match '^openssl:x64-windows-static')) { throw 'openssl static not installed' }
 
       - name: Save vcpkg binary cache
         if: steps.vcpkg-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: C:\vcache
-          key: vcpkg-${{ env.VCPKG_COMMIT }}-${{ env.OVERLAY_HASH }}-v1
+          key: vcpkg-${{ env.VCPKG_COMMIT }}-${{ env.OVERLAY_HASH }}-v2
 
       - name: Configure (preset x64-release)
         run: |
@@ -145,8 +174,14 @@ jobs:
             "-DVEYRA_DLSS_SDK_ROOT=$((Resolve-Path third_party_local/nvidia/DLSS_SDK_310.9.16).Path)" `
             -DVEYRA_FFMPEG_ROOT=C:/v/installed/x64-windows `
             -DVEYRA_LIBASS_ROOT=C:/v/installed/x64-windows-static `
+            -DOPENSSL_ROOT_DIR=C:/v/installed/x64-windows-static `
+            -DOPENSSL_USE_STATIC_LIBS=ON `
+            -DOPENSSL_MSVC_STATIC_RT=ON `
             -DVEYRA_LIBDOVI_ROOT=C:/dovi `
             "-DCMAKE_PREFIX_PATH=$env:QT_ROOT_DIR"
+          if (-not (Select-String -LiteralPath C:\b\build.ninja -Pattern 'VEYRA_HAS_AMD_OF=1' -SimpleMatch -Quiet)) {
+            throw 'VEYRA_HAS_AMD_OF=1 was not enabled during CMake configure'
+          }
 
       - name: Build veyra_qml_ui, virtual camera and shaders
         run: |
@@ -197,6 +232,11 @@ jobs:
             }
           }
           Copy-Item "$env:VCToolsRedistDir\x64\Microsoft.VC143.CRT\*.dll" $stage
+          $deps = (& dumpbin.exe /dependents "$stage\veyra_qml_ui.exe") -join "`n"
+          Write-Host "--- veyra_qml_ui.exe dependents:`n$deps"
+          if ($deps -match '(?i)libcrypto[^\r\n]*\.dll') {
+            throw 'veyra_qml_ui.exe unexpectedly linked OpenSSL dynamically'
+          }
           foreach ($f in 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'README.md', 'README_EN.md') { Copy-Item $f $stage }
           @'
           Veyra Windows CI build for development testing.
@@ -207,6 +247,7 @@ jobs:
           Copy-Item C:\v\installed\x64-windows\share\ffmpeg\copyright "$stage\licenses\FFMPEG-COPYRIGHT.txt"
           Copy-Item C:\v\installed\x64-windows\share\dav1d\copyright "$stage\licenses\DAV1D-COPYRIGHT.txt"
           Copy-Item C:\v\installed\x64-windows-static\share\libass\copyright "$stage\licenses\LIBASS-COPYRIGHT.txt"
+          Copy-Item C:\v\installed\x64-windows-static\share\openssl\copyright "$stage\licenses\OPENSSL-COPYRIGHT.txt"
           Copy-Item (Join-Path $env:DOVI_SOURCE 'LICENSE') "$stage\licenses\LIBDOVI-LICENSE.txt"
           [ordered]@{
             commit = $env:GITHUB_SHA; runId = $env:GITHUB_RUN_ID; runner = "$env:ImageOS $env:ImageVersion"
